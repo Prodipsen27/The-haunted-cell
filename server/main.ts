@@ -2,15 +2,19 @@ import { createServer } from "node:http";
 import { randomBytes, randomInt, randomUUID } from "node:crypto";
 import { guestHash, openResults } from "./results.ts";
 import { WebSocketServer, WebSocket } from "ws";
-import { advance, build, claim, repair, transfer, emp, createMatch, VERSION, type Match } from "./rules.ts";
+import {
+  advance, build, claim, repair, transfer, emp, hunt, steer, moveTo, toggleUnlatch, hunterSkill,
+  createMatch, HUNTER_SEAT, SEAT_COUNT, VERSION, type Match,
+} from "./rules.ts";
 
+const LOBBY_WAIT_MS = 120_000;
 const RESERVE_MS = 60_000;
 type Receipt = { type: "receipt"; seq: number; action: string; result: string };
 type Seat = {
   token: string; guest: string; peer: WebSocket | null; expiresAt: number; ready: boolean;
   nextSeq: number; lastReceipt?: Receipt; lastAction?: string;
 };
-type Lobby = { code: string; seats: (Seat | null)[]; host: number; solo: boolean; match: Match | null; resultSaved: boolean; nextSaveAttempt: number };
+type Lobby = { code: string; seats: (Seat | null)[]; host: number; solo: boolean; match: Match | null; resultSaved: boolean; nextSaveAttempt: number; deadline: number };
 const results = openResults(process.env.RESULTS_DB ?? "results.sqlite");
 const lobbies = new Map<string, Lobby>();
 const http = createServer((req, res) => {
@@ -26,32 +30,61 @@ function send(peer: WebSocket | null, data: object) {
 function broadcast(lobby: Lobby, data: object) {
   for (const seat of lobby.seats) if (seat) send(seat.peer, data);
 }
+function botSeats(lobby: Lobby) {
+  return lobby.seats.flatMap((seat, id) => seat?.peer ? [] : [id]);
+}
 function roster(lobby: Lobby) {
   broadcast(lobby, { type: "roster", code: lobby.code, inMatch: lobby.match !== null,
-    occupied: lobby.seats.map((seat, id) => seat !== null || (lobby.solo && id === 1)),
-    connected: lobby.seats.map((seat, id) => !!seat?.peer || (lobby.solo && id === 1)),
-    ready: lobby.seats.map((seat, id) => !!seat?.ready || (lobby.solo && id === 1)), host: lobby.host });
+    occupied: lobby.seats.map(seat => seat !== null),
+    connected: lobby.seats.map(seat => !!seat?.peer),
+    ready: lobby.seats.map(seat => !!seat?.ready), host: lobby.host,
+    bots: lobby.match?.bots ?? [],
+    remainingMs: lobby.deadline ? Math.max(0, lobby.deadline - performance.now()) : null });
+}
+function findSeat(lobby: Lobby, role: unknown, current = -1) {
+  return lobby.seats.findIndex((slot, id) => (!slot || id === current) &&
+    (role === "hunter" ? id === HUNTER_SEAT : role === "child" ? id < HUNTER_SEAT : true));
 }
 function release(lobby: Lobby, seat: number) {
   lobby.seats[seat] = null;
+  if (lobby.match) lobby.match.bots = botSeats(lobby);
   if (lobby.seats.every(slot => slot === null) && (!lobby.match || lobby.resultSaved)) lobbies.delete(lobby.code);
   else if (lobby.host === seat) lobby.host = lobby.seats.findIndex(slot => !!slot?.peer);
 }
 function startRound(lobby: Lobby): boolean {
   const id = randomUUID();
-  const host = lobby.seats[0]!;
+  const humans = lobby.seats.filter(member => member?.peer && (member.ready || lobby.solo)) as Seat[];
+  const guests = humans.map(member => member.guest);
   try {
-    results.start(id, host.guest, lobby.solo ? host.guest : lobby.seats[1]!.guest);
+    results.start(id, guests);
   } catch (error) {
     console.error("Could not register match", id, error);
     return false;
   }
-  lobby.match = createMatch(id, randomInt(2), lobby.solo);
+  lobby.deadline = 0;
+  for (const [index, member] of lobby.seats.entries()) {
+    if (!member || humans.includes(member)) continue;
+    release(lobby, index);
+    send(member.peer, { type: "error", reason: "ROUND_STARTED_WITHOUT_YOU" });
+    member.peer?.close();
+  }
+  lobby.match = createMatch(id, randomInt(HUNTER_SEAT), lobby.solo, botSeats(lobby), HUNTER_SEAT);
   lobby.resultSaved = false;
   lobby.nextSaveAttempt = 0;
   advance(lobby.match);
   broadcast(lobby, { type: "state", match: lobby.match });
+  roster(lobby);
   return true;
+}
+
+function checkStart(lobby: Lobby) {
+  if (!lobby.deadline || lobby.match) return;
+  const ready = lobby.seats.filter(member => member?.peer && member.ready).length;
+  if (performance.now() < lobby.deadline && ready < SEAT_COUNT) return;
+  lobby.deadline = 0;
+  if (ready && startRound(lobby)) return;
+  if (ready) broadcast(lobby, { type: "error", reason: "MATCH_STORAGE_UNAVAILABLE" });
+  roster(lobby);
 }
 
 const timer = setInterval(() => {
@@ -60,6 +93,7 @@ const timer = setInterval(() => {
     for (const [index, seat] of lobby.seats.entries()) {
       if (seat && seat.peer === null && now >= seat.expiresAt) release(lobby, index);
     }
+    checkStart(lobby);
     const match = lobby.match;
     if (!match || lobby.resultSaved) continue;
     if (!match.result) advance(match);
@@ -118,6 +152,7 @@ sockets.on("connection", peer => {
         slot.peer = peer;
         slot.expiresAt = 0;
         oldPeer?.close(4001, "Session replaced");
+        found.match.bots = botSeats(found);
         const state = found.match.result && !found.resultSaved
           ? { ...found.match, result: null, phase: "defense" }
           : found.match;
@@ -134,17 +169,20 @@ sockets.on("connection", peer => {
         }
         return;
       }
+      if (msg.role !== undefined && !["child", "hunter", "either"].includes(msg.role)) return error("INVALID_ROLE");
       if (msg.type === "create" || msg.type === "solo") {
         let code: string;
         do { code = String(randomInt(100000, 1000000)); } while (lobbies.has(code));
-        lobby = { code, seats: [null, null], host: 0, solo: msg.type === "solo", match: null, resultSaved: false, nextSaveAttempt: 0 };
+        lobby = { code, seats: Array(SEAT_COUNT).fill(null), host: 0, solo: msg.type === "solo", match: null, resultSaved: false, nextSaveAttempt: 0, deadline: 0 };
         lobbies.set(code, lobby);
-        seat = 0;
+        seat = findSeat(lobby, msg.role === "hunter" ? "hunter" : lobby.solo ? "child" : msg.role);
+        lobby.host = seat;
       } else if (msg.type === "join") {
         const found = lobbies.get(msg.code);
+        if (found) checkStart(found);
         if (!found || found.match || found.solo) return error("ROOM_UNAVAILABLE");
-        seat = found.seats.indexOf(null);
-        if (seat === -1) return error("ROOM_FULL");
+        seat = findSeat(found, msg.role);
+        if (seat === -1) return error(found.seats.every(Boolean) ? "ROOM_FULL" : "ROLE_UNAVAILABLE");
         lobby = found;
       } else return error("JOIN_FIRST");
       slot = { token: randomBytes(24).toString("hex"), guest, peer, expiresAt: 0, ready: false, nextSeq: 1 };
@@ -153,6 +191,7 @@ sockets.on("connection", peer => {
       if (lobby.solo) return startRound(lobby) ? undefined : error("MATCH_STORAGE_UNAVAILABLE");
       return roster(lobby);
     }
+    checkStart(lobby);
     if (slot.peer !== peer || lobby.seats[seat] !== slot) return;
     if (msg.type === "leave") {
       release(lobby, seat);
@@ -161,10 +200,26 @@ sockets.on("connection", peer => {
     }
     if (msg.type === "ready" && !lobby.match && typeof msg.value === "boolean") {
       slot.ready = msg.value;
+      checkStart(lobby);
+      if (!lobby.match) roster(lobby);
+      return;
+    }
+    if (msg.type === "role" && !lobby.match && ["child", "hunter", "either"].includes(msg.role)) {
+      const nextSeat = findSeat(lobby, msg.role, seat);
+      if (nextSeat === -1) return error("ROLE_UNAVAILABLE");
+      if (nextSeat !== seat) {
+        lobby.seats[seat] = null;
+        lobby.seats[nextSeat] = slot;
+        if (lobby.host === seat) lobby.host = nextSeat;
+        seat = nextSeat;
+        slot.ready = false;
+        send(peer, { type: "seat", seat });
+      }
       return roster(lobby);
     }
     if (msg.type === "rematch" && lobby.resultSaved && lobby.match?.phase === "defense_complete" && msg.matchId === lobby.match.id) {
       lobby.match = null;
+      lobby.deadline = performance.now() + LOBBY_WAIT_MS;
       for (const [index, member] of lobby.seats.entries()) {
         if (!member?.peer) release(lobby, index);
         else {
@@ -177,21 +232,33 @@ sockets.on("connection", peer => {
       if (lobby.solo) return startRound(lobby) ? undefined : error("MATCH_STORAGE_UNAVAILABLE");
       return roster(lobby);
     }
-    if (msg.type === "start" && !lobby.match && seat === lobby.host && lobby.seats.every(s => s?.peer && s.ready)) {
-      return startRound(lobby) ? undefined : error("MATCH_STORAGE_UNAVAILABLE");
+    if (msg.type === "start" && !lobby.match && seat === lobby.host && (!lobby.deadline || msg.immediate)) {
+      lobby.deadline = msg.immediate ? performance.now() : performance.now() + LOBBY_WAIT_MS;
+      checkStart(lobby);
+      if (!lobby.match) roster(lobby);
+      return;
     }
-    if ((msg.type === "claim" || msg.type === "build" || msg.type === "repair" || msg.type === "transfer" || msg.type === "emp") && lobby.match && lobby.match.id === msg.matchId) {
-      const action = JSON.stringify([msg.type, msg.roomId, msg.itemId, msg.revision]);
+    if (msg.type === "steer" && lobby.match && lobby.match.id === msg.matchId) {
+      steer(lobby.match, seat, msg.dx, msg.dy);
+      return;
+    }
+    if ((msg.type === "claim" || msg.type === "move" || msg.type === "unlatch" || msg.type === "build" || msg.type === "repair" || msg.type === "transfer" || msg.type === "emp" || msg.type === "hunt" || msg.type === "skill") && lobby.match && lobby.match.id === msg.matchId) {
+      const action = JSON.stringify([msg.type, msg.roomId, msg.itemId, msg.revision, msg.recipient, msg.tileX, msg.tileY, msg.x, msg.y, msg.evacuate, msg.skill]);
       if (msg.seq === slot.nextSeq - 1 && slot.lastReceipt) {
         if (action !== slot.lastAction) return error("SEQ_CONFLICT");
         return send(peer, slot.lastReceipt);
       }
       if (msg.seq !== slot.nextSeq) return error("EXPECTED_SEQUENCE");
       const match = lobby.match;
-      const result = msg.type === "claim" ? claim(match, seat, msg.roomId)
-        : msg.type === "build" ? build(match, seat, msg.itemId, msg.revision)
+      const result = msg.type === "hunt" ? hunt(match, seat, msg.roomId)
+        : msg.type === "skill" ? hunterSkill(match, seat, msg.skill)
+        : msg.type === "move" ? moveTo(match, seat, msg.x, msg.y)
+        : seat === HUNTER_SEAT ? "WRONG_ROLE"
+        : msg.type === "claim" ? claim(match, seat, msg.roomId)
+        : msg.type === "unlatch" ? toggleUnlatch(match, seat, Boolean(msg.evacuate))
+        : msg.type === "build" ? build(match, seat, msg.itemId, msg.revision, msg.tileX, msg.tileY)
         : msg.type === "repair" ? repair(match, seat)
-        : msg.type === "transfer" ? transfer(match, seat)
+        : msg.type === "transfer" ? transfer(match, seat, msg.recipient)
         : emp(match, seat);
       slot.lastAction = action;
       slot.lastReceipt = { type: "receipt", seq: slot.nextSeq++, action: msg.type, result };
@@ -206,6 +273,7 @@ sockets.on("connection", peer => {
     if (lobby.match) {
       slot.peer = null;
       slot.expiresAt = Date.now() + RESERVE_MS;
+      lobby.match.bots = botSeats(lobby);
     } else release(lobby, seat);
     roster(lobby);
   });

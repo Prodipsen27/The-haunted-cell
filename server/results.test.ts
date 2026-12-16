@@ -12,10 +12,11 @@ test("results survive reopening, finalize only once, and belong to the participa
   t.after(() => rmSync(dir, { recursive: true }));
   const a = guestHash("a".repeat(64))!;
   const b = guestHash("b".repeat(64))!;
+  const others = ["c", "d", "e", "f", "0"].map(digit => guestHash(digit.repeat(64))!);
   assert.equal(guestHash("123456"), null);
   const store = openResults(path, 100);
-  store.start("completed", a, b, 200);
-  store.start("unfinished", a, b, 201);
+  store.start("completed", [a, b, ...others], 200);
+  store.start("unfinished", [a, b], 201);
   assert.deepEqual(store.history(a), []);
 
   const match = createMatch("completed", 0);
@@ -34,5 +35,6 @@ test("results survive reopening, finalize only once, and belong to the participa
   ];
   assert.deepEqual(reopened.history(a).map(row => ({ ...row })), expected);
   assert.deepEqual(reopened.history(b).map(row => ({ ...row })), expected);
-  assert.deepEqual(reopened.history(guestHash("c".repeat(64))!), []);
+  for (const guest of others) assert.deepEqual(reopened.history(guest).map(row => ({ ...row })), [expected[1]]);
+  assert.deepEqual(reopened.history(guestHash("1".repeat(64))!), []);
 });

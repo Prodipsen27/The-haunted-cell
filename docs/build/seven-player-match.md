@@ -2,7 +2,7 @@
 
 [Handbook](README.md) · [PRD](prd.md) · [Asset inventory](asset-inventory.md)
 
-This is the target roster for the next version of Night Shift. The current Android build and the earlier implementation and test documents describe the two-defender prototype.
+This describes the seven-seat private match flow in the current source. Earlier implementation and verification documents cover the two-defender prototype.
 
 ## Roster and roles
 
@@ -30,9 +30,9 @@ Players can prefer **Child**, **Hunter**, or **Either**. An explicit preference 
 ## Gameplay and presentation work
 
 - The current map has six claimable shelters. Verify all six defenders can settle under the one-defender-per-shelter rule after the roster expands. Rebalance travel routes and the setup window with two opening shelters under contest.
-- Add an explicit recipient selection to charge sharing so a child can choose among up to five teammates. Keep the same atomic debit and credit.
-- Render six readable child silhouettes or variants, six roster cards and one hunter card. Mark bots, connection state and readiness in text or shape. Use the hunter face and track silhouette for both controllers.
-- Add hunter-only controls for routing and attacks. Server rules own movement, valid targets, attack timing and damage. The bot hunter uses the same match state and combat constraints.
+- Use an explicit recipient selection to charge sharing so a child can choose among up to five teammates. Keep the same atomic debit and credit.
+- The lobby lists six defender seats and one hunter seat. The board distinguishes defenders by color, labels bot-owned shelters and uses the same hunter sprite for both controllers. Distinct production character art and balance playtests remain open.
+- The hunter taps an occupied shelter to set a target. The server routes the hunter and attacks automatically on arrival, applying the same damage, stun and recovery rules for both controllers. The bot hunter uses the same match state and combat constraints.
 - Keep each contender's role and controller on the authoritative roster. Persist all human participants in the result history so a seven-player result is accessible to the humans who played it.
 
 ## Acceptance cases

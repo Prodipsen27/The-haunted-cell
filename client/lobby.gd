@@ -1,21 +1,43 @@
 extends MarginContainer
 
-const VERSION := "annex-8"
+const VERSION := "annex-10"
+const HUNTER_SEAT := 6
+const SEAT_COUNT := 7
 const Presentation := preload("res://presentation.gd")
+
+const SHELTER_NAMES := ["01 LAUNDRY", "02 RADIO", "03 PUMP", "04 FIRST AID", "05 ARCHIVE", "06 PANTRY"]
+const PERK_INFO := [
+	"Steam Vents · EMP costs 4C & slows Hunter",
+	"Radar Array · +Sight & reveals Hunter attacks",
+	"Hydro Turbine · +1 bonus Charge/sec",
+	"Med-Station · Repair +24 HP & heals crew",
+	"Blueprints · 15% Supply discount on builds",
+	"Supply Cache · +14 start Supplies & +1S/sec",
+]
+const SPATIAL_ITEMS := [
+	["turret_1", "Sentry Mk1", true],
+	["turret_2", "Upgrade Mk2", true],
+	["generator_1", "Aux Gen", true],
+	["capacitor_1", "Capacitor", true],
+	["drone_1", "Repair Drone", true],
+	["generator_2", "Upgrade Gen", true],
+	["shutter_2", "Shutter Mk2", false],
+	["shutter_3", "Shutter Mk3", false],
+]
+const HUNTER_XP_CAPS := [0, 80, 180, 300, 300]
+
 var backdrop := Presentation.new()
-var title := Label.new()
-var menu_space := Control.new()
-var metrics := HBoxContainer.new()
-var numbers: Dictionary = {}
 var preview_url := OS.get_environment("NIGHT_SHIFT_PREVIEW_URL")
 var socket := WebSocketPeer.new()
 var connecting := false
 var sent_join := false
 var connection_kind := "create"
+var requested_role := "either"
 var asking_history := false
 var guest_key := ""
 var profile := ConfigFile.new()
 const PROFILE_PATH := "user://night-shift.cfg"
+
 var seat := -1
 var sequence := 1
 var match_id := ""
@@ -26,39 +48,58 @@ var resume_token := ""
 var reconnect_until := 0
 var retry_at := 0
 var last_message_at := 0
-var teammate_connected := true
+var armed_item := ""
 
 var layout := VBoxContainer.new()
+var header_row := HBoxContainer.new()
+var title := Label.new()
+var cam_button: Button
+var menu_space := Control.new()
 var address := LineEdit.new()
 var code := LineEdit.new()
 var status := Label.new()
+
 var entry := VBoxContainer.new()
 var history_panel := VBoxContainer.new()
 var history_text := Label.new()
+
 var lobby := VBoxContainer.new()
 var roster_label := Label.new()
+var role_row := HBoxContainer.new()
 var ready_button: Button
 var start_button: Button
+var start_now_button: Button
+
 var board := VBoxContainer.new()
+var metrics := HBoxContainer.new()
+var metric_captions: Dictionary = {}
+var numbers: Dictionary = {}
 var board_status := Label.new()
-var threat := Label.new()
 var floor_plan := preload("res://floor_plan.gd").new()
-var actions := GridContainer.new()
+var threat := Label.new()
+
+var defender_tray := VBoxContainer.new()
+var build_grid := GridContainer.new()
 var build_buttons: Dictionary = {}
+var utility_grid := GridContainer.new()
 var repair_button: Button
-var transfer_button: Button
 var emp_button: Button
-var transfer_prompt := ConfirmationDialog.new()
-var return_button: Button
+var unlatch_button: Button
+var evac_button: Button
+var transfer_button: Button
+var transfer_popup := PopupPanel.new()
+var transfer_list := VBoxContainer.new()
+
+var hunter_tray := HBoxContainer.new()
+var skill_buttons: Dictionary = {}
+
+var end_row := HBoxContainer.new()
 var rematch_button: Button
+var return_button: Button
+
 var current_room: Dictionary = {}
 var last_match: Dictionary = {}
-const ITEMS := {
- "turret_1": "Build turret", "turret_2": "Upgrade turret",
- "shutter_2": "Reinforce shutter", "shutter_3": "Fortify shutter",
- "generator_2": "Upgrade generator",
-}
-const MAX_HP := [0, 72, 108, 152]
+var last_roster: Dictionary = {}
 
 func _ready() -> void:
 	theme = Presentation.make_theme()
@@ -67,6 +108,7 @@ func _ready() -> void:
 	add_child(background_layer)
 	background_layer.add_child(backdrop)
 	backdrop.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+
 	if preview_url.is_empty():
 		profile.load(PROFILE_PATH)
 	guest_key = String(profile.get_value("guest", "key", ""))
@@ -75,143 +117,221 @@ func _ready() -> void:
 		profile.set_value("guest", "key", guest_key)
 		if preview_url.is_empty():
 			profile.save(PROFILE_PATH)
+
 	add_child(layout)
-	layout.add_theme_constant_override("separation", 8)
+	layout.add_theme_constant_override("separation", 6)
 	layout.add_child(menu_space)
+
+	header_row.add_theme_constant_override("separation", 8)
+	layout.add_child(header_row)
 	title.text = "NIGHT\nSHIFT"
+	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	title.add_theme_font_override("font", Presentation.HEADLINE)
-	title.add_theme_font_size_override("font_size", 66)
-	title.add_theme_constant_override("line_spacing", -16)
-	layout.add_child(title)
+	title.add_theme_font_size_override("font_size", 58)
+	title.add_theme_constant_override("line_spacing", -14)
+	header_row.add_child(title)
+	cam_button = make_button(header_row, "Cam: Follow", func():
+		var overview := floor_plan.toggle_zoom()
+		cam_button.text = "Cam: Map" if overview else "Cam: Follow"
+	, 34)
+	cam_button.custom_minimum_size.x = 104
+	cam_button.hide()
+
 	layout.add_child(status)
 	status.add_theme_color_override("font_color", Presentation.STEEL)
 	status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	status.text = "Host or join a private match."
+	status.text = "1v6 Asymmetric Shelter Survival · Host, join, or play solo."
+
+	_build_entry_menu()
+	_build_history_panel()
+	_build_lobby_panel()
+	_build_match_board()
+	update_chrome()
+
+func _build_entry_menu() -> void:
 	layout.add_child(entry)
-	entry.add_theme_constant_override("separation", 12)
+	entry.add_theme_constant_override("separation", 10)
 	address.text = String(profile.get_value("connection", "address", "ws://127.0.0.1:8080"))
-	address.placeholder_text = "Server address"
-	address.custom_minimum_size.y = 48
+	address.placeholder_text = "Server address (ws://...)"
+	address.custom_minimum_size.y = 44
 	entry.add_child(address)
 	code.placeholder_text = "Six-digit room code"
 	code.max_length = 6
-	code.custom_minimum_size.y = 48
+	code.custom_minimum_size.y = 44
 	entry.add_child(code)
+
 	var menu_actions := HBoxContainer.new()
 	menu_actions.add_theme_constant_override("separation", 8)
 	entry.add_child(menu_actions)
-	Presentation.primary(make_button(menu_actions, "Host match", connect_to_server.bind("create")))
-	make_button(menu_actions, "Join match", connect_to_server.bind("join"))
-	var options := HBoxContainer.new()
-	options.add_theme_constant_override("separation", 8)
-	entry.add_child(options)
-	make_button(options, "Play solo", connect_to_server.bind("solo"))
-	make_button(options, "Match history", request_history)
+	Presentation.primary(make_button(menu_actions, "Host 1v6 Match", connect_to_server.bind("create", "either")))
+	make_button(menu_actions, "Join Match", connect_to_server.bind("join", "either"))
+
+	var solo_row := HBoxContainer.new()
+	solo_row.add_theme_constant_override("separation", 8)
+	entry.add_child(solo_row)
+	make_button(solo_row, "Solo Defender", connect_to_server.bind("solo", "child"))
+	Presentation.danger(make_button(solo_row, "Solo Hunter", connect_to_server.bind("solo", "hunter")))
+
+	make_button(entry, "Match History", request_history, 42)
+
 	if not preview_url.is_empty():
-		status.text = "Play a local round with an automated teammate."
+		address.text = preview_url
+		status.text = "Local preview ready · Choose Defender or Hunter against 6 AI."
 		for child in entry.get_children():
 			child.hide()
-		Presentation.primary(make_button(entry, "Play preview", func():
+		var preview_row := HBoxContainer.new()
+		preview_row.add_theme_constant_override("separation", 8)
+		entry.add_child(preview_row)
+		Presentation.primary(make_button(preview_row, "Play as Defender", func():
 			address.text = preview_url
-			connect_to_server("solo")
+			connect_to_server("solo", "child")
 		))
+		Presentation.danger(make_button(preview_row, "Play as Hunter", func():
+			address.text = preview_url
+			connect_to_server("solo", "hunter")
+		))
+
+func _build_history_panel() -> void:
 	layout.add_child(history_panel)
-	var history_scroll := ScrollContainer.new()
-	history_scroll.custom_minimum_size.y = 380
-	history_panel.add_child(history_scroll)
-	history_text.add_theme_constant_override("line_spacing", 8)
-	history_scroll.add_child(history_text)
+	history_panel.add_theme_constant_override("separation", 8)
+	var scroll := ScrollContainer.new()
+	scroll.custom_minimum_size.y = 360
+	history_panel.add_child(scroll)
+	history_text.add_theme_constant_override("line_spacing", 6)
+	scroll.add_child(history_text)
 	make_button(history_panel, "Back to main menu", func():
 		history_panel.hide()
 		entry.show()
 		update_chrome()
-		status.text = "Host or join a private match."
+		status.text = "1v6 Asymmetric Shelter Survival · Host, join, or play solo."
 	)
 	history_panel.hide()
+
+func _build_lobby_panel() -> void:
 	layout.add_child(lobby)
+	lobby.add_theme_constant_override("separation", 8)
+	roster_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	lobby.add_child(roster_label)
-	ready_button = make_button(lobby, "Ready", func(): send({"type": "ready", "value": not ready_state}))
-	start_button = make_button(lobby, "Start", func(): send({"type": "start"}))
+
+	role_row.add_theme_constant_override("separation", 6)
+	lobby.add_child(role_row)
+	make_button(role_row, "Play Defender", func(): send({"type": "role", "role": "child"}), 40)
+	make_button(role_row, "Play Hunter", func(): send({"type": "role", "role": "hunter"}), 40)
+	make_button(role_row, "Either Role", func(): send({"type": "role", "role": "either"}), 40)
+
+	ready_button = make_button(lobby, "Ready", func(): send({"type": "ready", "value": not ready_state}), 46)
+	Presentation.primary(ready_button)
+
+	var host_row := HBoxContainer.new()
+	host_row.add_theme_constant_override("separation", 8)
+	lobby.add_child(host_row)
+	start_now_button = make_button(host_row, "Start Now (Fill Bots)", func(): send({"type": "start", "immediate": true}), 44)
+	start_button = make_button(host_row, "Start 2m Countdown", func(): send({"type": "start"}), 44)
+	make_button(lobby, "Leave Lobby", _leave_to_menu, 40)
 	lobby.hide()
+
+func _build_match_board() -> void:
 	layout.add_child(board)
-	board.add_theme_constant_override("separation", 7)
-	metrics.add_theme_constant_override("separation", 6)
+	board.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	board.add_theme_constant_override("separation", 4)
+
+	metrics.add_theme_constant_override("separation", 4)
 	board.add_child(metrics)
-	for label in ["Time", "Supplies", "Charge"]:
+	for key in ["A", "B", "C", "D"]:
 		var card := PanelContainer.new()
 		card.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		card.add_theme_stylebox_override("panel", Presentation.panel(Color("#202d29"), Color("#42564a")))
+		card.add_theme_stylebox_override("panel", Presentation.panel(Color("#192523"), Color("#3c5047"), 6))
 		metrics.add_child(card)
 		var stack := VBoxContainer.new()
-		stack.add_theme_constant_override("separation", 0)
+		stack.add_theme_constant_override("separation", -1)
 		card.add_child(stack)
-		var caption := Label.new()
-		caption.text = label.to_upper()
-		caption.add_theme_font_size_override("font_size", 10)
-		caption.add_theme_color_override("font_color", Presentation.STEEL)
-		stack.add_child(caption)
-		var number := Label.new()
-		number.add_theme_font_override("font", Presentation.HEADLINE)
-		number.add_theme_font_size_override("font_size", 25)
-		stack.add_child(number)
-		numbers[label] = number
-	board.add_child(board_status)
+		var cap := Label.new()
+		cap.add_theme_font_size_override("font_size", 9)
+		cap.add_theme_color_override("font_color", Presentation.STEEL)
+		stack.add_child(cap)
+		metric_captions[key] = cap
+		var num := Label.new()
+		num.add_theme_font_override("font", Presentation.HEADLINE)
+		num.add_theme_font_size_override("font_size", 18)
+		stack.add_child(num)
+		numbers[key] = num
+
 	board_status.add_theme_font_override("font", Presentation.HEADLINE)
-	board_status.add_theme_font_size_override("font_size", 19)
+	board_status.add_theme_font_size_override("font_size", 13)
+	board_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	board.add_child(board_status)
+
 	board.add_child(floor_plan)
-	floor_plan.room_selected.connect(request_claim)
+	floor_plan.tile_tapped.connect(_on_tile_tapped)
+	floor_plan.steer_changed.connect(_on_steer_changed)
+	floor_plan.sfx_requested.connect(backdrop.sfx)
+
+	threat.add_theme_font_size_override("font_size", 11)
 	threat.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	board.add_child(threat)
-	threat.hide()
-	actions.columns = 2
-	actions.add_theme_constant_override("h_separation", 8)
-	actions.add_theme_constant_override("v_separation", 6)
-	board.add_child(actions)
-	for item in ITEMS:
-		var button := make_button(actions, ITEMS[item], request_build.bind(item))
-		button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		button.add_theme_font_size_override("font_size", 14)
-		build_buttons[item] = button
-	repair_button = make_button(actions, "Repair shutter", func(): send_action({"type": "repair"}))
-	repair_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	repair_button.add_theme_font_size_override("font_size", 14)
-	transfer_button = make_button(actions, "Send charge", func(): transfer_prompt.popup_centered())
-	transfer_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	transfer_button.add_theme_font_size_override("font_size", 14)
-	transfer_prompt.title = "Send 5 charge?"
-	transfer_prompt.dialog_text = "Your teammate receives 5 charge immediately."
-	transfer_prompt.ok_button_text = "Send charge"
-	transfer_prompt.confirmed.connect(func():
-		if actions.visible and not transfer_button.disabled:
-			send_action({"type": "transfer"})
-	)
-	add_child(transfer_prompt)
-	emp_button = make_button(actions, "Door EMP", func(): send_action({"type": "emp"}))
-	emp_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	emp_button.add_theme_font_size_override("font_size", 14)
+
+	defender_tray.add_theme_constant_override("separation", 4)
+	board.add_child(defender_tray)
+	build_grid.columns = 4
+	build_grid.add_theme_constant_override("h_separation", 4)
+	build_grid.add_theme_constant_override("v_separation", 4)
+	defender_tray.add_child(build_grid)
+	for entry_def in SPATIAL_ITEMS:
+		var id: String = entry_def[0]
+		var label: String = entry_def[1]
+		var spatial: bool = entry_def[2]
+		var btn := make_button(build_grid, label, _on_build_button.bind(id, spatial), 38)
+		btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		btn.add_theme_font_size_override("font_size", 11)
+		build_buttons[id] = btn
+
+	utility_grid.columns = 5
+	utility_grid.add_theme_constant_override("h_separation", 4)
+	defender_tray.add_child(utility_grid)
+	repair_button = make_button(utility_grid, "Repair", func(): send_action({"type": "repair"}), 38)
+	emp_button = make_button(utility_grid, "EMP", func(): send_action({"type": "emp"}), 38)
 	Presentation.primary(emp_button)
-	rematch_button = make_button(board, "Play again", func():
+	unlatch_button = make_button(utility_grid, "Unlatch", func(): send_action({"type": "unlatch", "evacuate": false}), 38)
+	evac_button = make_button(utility_grid, "Evac!", func(): send_action({"type": "unlatch", "evacuate": true}), 38)
+	Presentation.danger(evac_button)
+	transfer_button = make_button(utility_grid, "Send 5C", _open_transfer_picker, 38)
+	for b in [repair_button, emp_button, unlatch_button, evac_button, transfer_button]:
+		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		b.add_theme_font_size_override("font_size", 11)
+
+	transfer_popup.add_theme_stylebox_override("panel", Presentation.panel(Color("#162120"), Presentation.CYAN, 8))
+	transfer_list.add_theme_constant_override("separation", 6)
+	transfer_popup.add_child(transfer_list)
+	add_child(transfer_popup)
+
+	hunter_tray.add_theme_constant_override("separation", 6)
+	board.add_child(hunter_tray)
+	for sk in [["lunge", "Lunge (Lv1)"], ["roar", "Jam Roar (Lv2)"], ["blackout", "Blackout (Lv3)"]]:
+		var btn := make_button(hunter_tray, sk[1], func(): send_action({"type": "skill", "skill": sk[0]}), 44)
+		btn.add_theme_font_size_override("font_size", 12)
+		if sk[0] == "lunge":
+			Presentation.primary(btn)
+		else:
+			Presentation.danger(btn)
+		skill_buttons[sk[0]] = btn
+	hunter_tray.hide()
+
+	end_row.add_theme_constant_override("separation", 8)
+	board.add_child(end_row)
+	rematch_button = make_button(end_row, "Play Again", func():
 		rematch_button.disabled = true
 		send({"type": "rematch", "matchId": match_id})
-	)
-	rematch_button.hide()
-	return_button = make_button(board, "Back to main menu", func():
-		send({"type": "leave"})
-		resume_token = ""
-		reconnect_until = 0
-		seat = -1
-		status.text = "Host or join a private match." if preview_url.is_empty() else "Play a local round with an automated teammate."
-		socket.close()
-	)
-	return_button.hide()
-	actions.hide()
+	, 42)
+	Presentation.primary(rematch_button)
+	return_button = make_button(end_row, "Main Menu", _leave_to_menu, 42)
+	end_row.hide()
+	defender_tray.hide()
 	board.hide()
-	update_chrome()
 
-func make_button(parent: Control, caption: String, action: Callable) -> Button:
+func make_button(parent: Control, caption: String, action: Callable, min_h: int = 46) -> Button:
 	var button := Button.new()
 	button.text = caption
-	button.custom_minimum_size.y = 48
+	button.custom_minimum_size.y = min_h
 	if parent is HBoxContainer:
 		button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	button.pressed.connect(action)
@@ -220,20 +340,41 @@ func make_button(parent: Control, caption: String, action: Callable) -> Button:
 
 func update_chrome() -> void:
 	var menu := entry.visible
+	var in_board := board.visible
+	var pad := 10 if in_board else 22
+	for side in ["margin_left", "margin_top", "margin_right", "margin_bottom"]:
+		add_theme_constant_override(side, pad)
 	backdrop.show_menu_art(menu)
 	menu_space.visible = menu
-	menu_space.custom_minimum_size.y = 154.0 if preview_url.is_empty() else 180.0
+	menu_space.custom_minimum_size.y = 110.0 if preview_url.is_empty() else 145.0
 	title.text = "NIGHT\nSHIFT" if menu else "NIGHT SHIFT"
-	title.add_theme_font_size_override("font_size", 66 if menu else 25)
+	title.add_theme_font_size_override("font_size", 58 if menu else 20)
 	title.add_theme_constant_override("line_spacing", -14 if menu else 0)
+	cam_button.visible = in_board
+	status.visible = not in_board or reconnect_until > 0
 
-func connect_to_server(kind: String) -> void:
+func _leave_to_menu() -> void:
+	if socket.get_ready_state() == WebSocketPeer.STATE_OPEN:
+		send({"type": "leave"})
+	socket.close()
+	socket = WebSocketPeer.new()
+	connecting = false
+	sent_join = false
+	resume_token = ""
+	reconnect_until = 0
+	seat = -1
+	_set_armed_item("")
+	status.text = "1v6 Asymmetric Shelter Survival · Host, join, or play solo." if preview_url.is_empty() else "Local preview ready · Choose Defender or Hunter against 6 AI."
+	show_main_menu()
+
+func connect_to_server(kind: String, role: String = "either") -> void:
 	if connecting:
 		return
 	if kind == "join" and (code.text.length() != 6 or not code.text.is_valid_int()):
 		status.text = "Enter the six-digit room code."
 		return
 	connection_kind = kind
+	requested_role = role
 	asking_history = false
 	resume_token = ""
 	reconnect_until = 0
@@ -241,6 +382,7 @@ func connect_to_server(kind: String) -> void:
 	sequence = 1
 	match_id = ""
 	pending = false
+	_set_armed_item("")
 	open_socket()
 	status.text = "Connecting…" if connecting else "Check the server address."
 
@@ -276,7 +418,7 @@ func _process(_delta: float) -> void:
 					send({"type": "resume", "version": VERSION, "code": room_code, "token": resume_token})
 				else:
 					var operation := "history" if asking_history else connection_kind
-					send({"type": operation, "version": VERSION, "code": code.text, "guestKey": guest_key})
+					send({"type": operation, "version": VERSION, "code": code.text, "role": requested_role, "guestKey": guest_key})
 			while socket.get_available_packet_count() > 0:
 				var message: Variant = JSON.parse_string(socket.get_packet().get_string_from_utf8())
 				if message is Dictionary:
@@ -299,7 +441,9 @@ func connection_lost(now: int) -> void:
 		retry_at = now + 650
 		pending = false
 		status.text = "Connection lost. Reconnecting…"
-		render_match(last_match)
+		update_chrome()
+		if not last_match.is_empty():
+			render_match(last_match)
 		return
 	if seat >= 0 or not sent_join:
 		status.text = "Disconnected. Host or join again."
@@ -309,39 +453,134 @@ func resume_failed() -> void:
 	connecting = false
 	socket = WebSocketPeer.new()
 	reconnect_until = 0
-	status.text = "Your seat reservation expired. Host or join a new match."
+	status.text = "Seat reservation expired. Start or join a new match."
 	show_main_menu()
 
 func show_main_menu() -> void:
-	transfer_prompt.hide()
+	transfer_popup.hide()
 	seat = -1
 	resume_token = ""
 	match_id = ""
+	_set_armed_item("")
 	lobby.hide()
 	board.hide()
 	entry.show()
 	update_chrome()
 
 func send(payload: Dictionary) -> void:
-	socket.send_text(JSON.stringify(payload))
+	if socket.get_ready_state() == WebSocketPeer.STATE_OPEN:
+		socket.send_text(JSON.stringify(payload))
 
-func request_claim(room: int) -> void:
-	send_action({"type": "claim", "roomId": room})
+func _set_armed_item(item_id: String) -> void:
+	armed_item = item_id
+	floor_plan.set_armed_item(item_id)
 
-func request_build(item: String) -> void:
-	send_action({"type": "build", "itemId": item, "revision": current_room.revision})
+func _on_steer_changed(dx: float, dy: float) -> void:
+	if match_id.is_empty() or reconnect_until > 0:
+		return
+	send({"type": "steer", "matchId": match_id, "dx": dx, "dy": dy})
+
+func _on_build_button(item_id: String, spatial: bool) -> void:
+	if current_room.is_empty():
+		return
+	if not spatial:
+		_set_armed_item("")
+		send_action({"type": "build", "itemId": item_id, "revision": current_room.revision})
+		backdrop.sfx("build")
+		return
+	if armed_item == item_id:
+		_set_armed_item("")
+		send_action({"type": "build", "itemId": item_id, "revision": current_room.revision})
+		backdrop.sfx("build")
+	else:
+		_set_armed_item(item_id)
+
+func _on_tile_tapped(tx: int, ty: int, room_id: int) -> void:
+	if last_match.is_empty() or last_match.phase == "defense_complete" or reconnect_until > 0:
+		return
+	if seat == HUNTER_SEAT:
+		if last_match.phase != "defense":
+			return
+		if room_id >= 0 and int(last_match.rooms[room_id].integrity) > 0:
+			send_action({"type": "hunt", "roomId": room_id})
+		else:
+			send_action({"type": "move", "x": float(tx) + 0.5, "y": float(ty) + 0.5})
+		return
+
+	var defender: Dictionary = last_match.defenders[seat]
+	if bool(defender.eliminated):
+		return
+
+	if not armed_item.is_empty() and defender.roomId != null and room_id == int(defender.roomId):
+		var chosen := armed_item
+		_set_armed_item("")
+		send_action({"type": "build", "itemId": chosen, "revision": current_room.revision, "tileX": tx, "tileY": ty})
+		backdrop.sfx("build")
+		return
+
+	var homeless: bool = defender.roomId == null or int(last_match.rooms[int(defender.roomId)].integrity) <= 0
+	if room_id >= 0 and last_match.rooms[room_id].owner == null and int(last_match.rooms[room_id].revision) == 0 and homeless:
+		send_action({"type": "claim", "roomId": room_id})
+		return
+
+	if last_match.phase == "defense" and defender.roomId != null and room_id == int(defender.roomId):
+		for s in current_room.get("structures", []):
+			if int(s.x) == tx and int(s.y) == ty and int(s.tier) == 1:
+				var upg := "turret_2" if String(s.kind) == "turret" else ("generator_2" if String(s.kind) == "generator" else "")
+				if not upg.is_empty():
+					send_action({"type": "build", "itemId": upg, "revision": current_room.revision, "tileX": tx, "tileY": ty})
+					backdrop.sfx("build")
+					return
+
+	send_action({"type": "move", "x": float(tx) + 0.5, "y": float(ty) + 0.5})
+
+func _open_transfer_picker() -> void:
+	if last_match.is_empty():
+		return
+	for c in transfer_list.get_children():
+		c.queue_free()
+	var heading := Label.new()
+	heading.text = "Send 5 Charge to Teammate:"
+	heading.add_theme_font_override("font", Presentation.HEADLINE)
+	transfer_list.add_child(heading)
+	var count := 0
+	for d in last_match.defenders:
+		var s := int(d.seat)
+		if s == seat or bool(d.eliminated) or d.roomId == null:
+			continue
+		var r: Dictionary = last_match.rooms[int(d.roomId)]
+		if int(r.integrity) <= 0:
+			continue
+		count += 1
+		var cap := int(r.get("chargeCap", 40))
+		var btn := make_button(transfer_list, "D%d · %s (%d/%dC · %d HP)" % [
+			s + 1, SHELTER_NAMES[int(r.id)], int(r.charge), cap, int(r.integrity)
+		], func():
+			transfer_popup.hide()
+			send_action({"type": "transfer", "recipient": s})
+		, 38)
+		btn.disabled = int(r.charge) > cap - 5
+	if count == 0:
+		var none := Label.new()
+		none.text = "No active teammates available."
+		transfer_list.add_child(none)
+	make_button(transfer_list, "Cancel", func(): transfer_popup.hide(), 34)
+	transfer_popup.popup_centered(Vector2i(290, 0))
 
 func send_action(payload: Dictionary) -> void:
-	if pending or reconnect_until > 0:
+	if pending or reconnect_until > 0 or match_id.is_empty():
 		return
 	pending = true
 	payload.matchId = match_id
 	payload.seq = sequence
 	send(payload)
-	render_match(last_match)
+	if not last_match.is_empty():
+		render_match(last_match)
 
 func handle(message: Dictionary) -> void:
-	match message.type:
+	match String(message.get("type", "")):
+		"heartbeat":
+			return
 		"history":
 			asking_history = false
 			connecting = false
@@ -360,24 +599,26 @@ func handle(message: Dictionary) -> void:
 		"joined":
 			save_address()
 			seat = int(message.seat)
-			room_code = message.code
-			resume_token = message.token
+			room_code = String(message.code)
+			resume_token = String(message.token)
 			entry.hide()
 			lobby.show()
 			update_chrome()
+		"seat":
+			seat = int(message.seat)
+			ready_state = false
+			if not last_roster.is_empty():
+				_render_roster(last_roster)
 		"resumed":
 			reconnect_until = 0
 			seat = int(message.seat)
 			sequence = int(message.nextSeq)
 			pending = false
 			status.text = "Reconnected."
-			if message.get("lastReceipt", {}).get("action") == "build" and message.lastReceipt.result == "ACCEPTED":
-				status.text = "Reconnected. Your last purchase was saved."
 			render_match(message.match)
 		"roster":
-			var other: int = 1 - seat
-			teammate_connected = message.connected[other]
-			if message.inMatch:
+			last_roster = message
+			if bool(message.inMatch):
 				if not last_match.is_empty():
 					render_match(last_match)
 				return
@@ -385,25 +626,20 @@ func handle(message: Dictionary) -> void:
 			last_match = {}
 			pending = false
 			sequence = 1
+			_set_armed_item("")
 			board.hide()
 			lobby.show()
-			ready_state = message.ready[seat]
-			status.text = "Room code  %s" % message.code
-			roster_label.text = "You are Defender %d\n%s" % [seat + 1,
-				("Teammate ready" if message.ready[other] else "Teammate joined") if message.occupied[other] else "Waiting for teammate"]
-			ready_button.text = "Cancel ready" if ready_state else "Ready"
-			start_button.visible = int(message.host) == seat
-			start_button.disabled = not (ready_state and message.ready[other])
+			update_chrome()
+			_render_roster(message)
 		"state":
 			render_match(message.match)
 		"receipt":
 			pending = false
 			sequence = int(message.seq) + 1
-			if message.result == "ACCEPTED":
-				status.text = {"claim": "Shelter route confirmed.", "build": "Construction complete.", "repair": "Shutter repaired.", "transfer": "Sent 5 charge to your teammate.", "emp": "Hunter stunned. Make those seconds count."}.get(message.action, "Action complete.")
-			else:
-				status.text = String(message.result).replace("_", " ").capitalize()
-			render_match(last_match)
+			if message.result != "ACCEPTED":
+				board_status.text = String(message.result).replace("_", " ").capitalize()
+			if not last_match.is_empty():
+				render_match(last_match)
 		"error":
 			status.text = String(message.reason).replace("_", " ").capitalize()
 			pending = false
@@ -414,6 +650,37 @@ func handle(message: Dictionary) -> void:
 			elif not last_match.is_empty():
 				render_match(last_match)
 
+func _render_roster(msg: Dictionary) -> void:
+	ready_state = bool(msg.ready[seat]) if seat >= 0 and seat < msg.ready.size() else false
+	var timer_txt := ""
+	if msg.get("remainingMs") != null:
+		var sec := ceili(float(msg.remainingMs) / 1000.0)
+		timer_txt = " · Auto-start in %d:%02d" % [sec / 60, sec % 60]
+	status.text = "Room Code: %s%s" % [String(msg.code), timer_txt]
+
+	var lines: PackedStringArray = []
+	for i in SEAT_COUNT:
+		var role_title := "HUNTER" if i == HUNTER_SEAT else "Defender %d" % (i + 1)
+		var tag := "Bot fill"
+		if bool(msg.occupied[i]):
+			tag = "Ready" if bool(msg.ready[i]) else "Joined"
+			if not bool(msg.connected[i]):
+				tag = "Disconnected"
+		if i == seat:
+			tag = "YOU · " + tag
+		lines.append("%s — %s" % [role_title, tag])
+	roster_label.text = "\n".join(lines)
+	ready_button.text = "Cancel Ready" if ready_state else "Ready Up"
+	var is_host := int(msg.host) == seat
+	start_button.visible = is_host
+	start_now_button.visible = is_host
+	var any_ready := false
+	for r in msg.ready:
+		if bool(r):
+			any_ready = true
+	start_now_button.disabled = not any_ready
+	start_button.disabled = msg.get("remainingMs") != null
+
 func save_address() -> void:
 	if not preview_url.is_empty():
 		return
@@ -422,117 +689,231 @@ func save_address() -> void:
 
 func result_name(outcome: Variant) -> String:
 	return {
-		"hunter_defeated": "Victory · hunter defeated",
-		"defenders_lost": "Defeat · all shelters breached",
-		"extracted": "Victory · extraction complete",
-		"interrupted": "Interrupted · server restarted",
+		"hunter_defeated": "VICTORY · Hunter Defeated",
+		"defenders_lost": "DEFEAT · All Defenders Eliminated",
+		"extracted": "VICTORY · Extraction Complete",
+		"interrupted": "Interrupted · Server Restarted",
 	}.get(outcome, "")
 
 func render_match(state: Dictionary) -> void:
 	if not match_id.is_empty() and match_id != state.id:
 		sequence = 1
 		pending = false
-	if not last_match.is_empty() and last_match.phase == "setup" and state.phase == "defense" and reconnect_until == 0:
-		status.text = "Build a turret. Use Door EMP when the hunter reaches you."
-	if match_id != state.id or state.phase != "defense" or reconnect_until > 0:
-		transfer_prompt.hide()
-	if seat >= 0 and state.lastTransfer != null and not last_match.is_empty() and last_match.id == state.id:
-		var event: Dictionary = state.lastTransfer
-		if last_match.lastTransfer != event and state.tick - event.tick <= 2 and event.to == state.defenders[seat].roomId:
-			status.text = "Teammate sent you 5 charge."
+		_set_armed_item("")
 	last_match = state
-	match_id = state.id
+	match_id = String(state.id)
 	entry.hide()
 	lobby.hide()
 	board.show()
 	update_chrome()
-	var defender: Dictionary = state.defenders[seat]
-	var setup: bool = state.phase == "setup"
-	floor_plan.present(state, seat, setup and not pending and reconnect_until == 0 and defender.travel == null and defender.roomId == null)
-	var seconds := maxi(0, ceili((200 - float(state.tick)) / 10))
-	var location := "Tap an open shelter on the map."
-	if defender.travel != null:
-		location = "Returning to the desk. Choose another shelter on arrival." if defender.travel.returning else "Moving to shelter."
-	elif defender.roomId != null:
-		location = "Shelter %d secured" % (int(defender.roomId) + 1)
-	board_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	metrics.hide()
-	board_status.text = "Claim a shelter · %ds\n%s" % [seconds, location]
-	return_button.visible = state.phase == "defense_complete" and reconnect_until == 0
-	rematch_button.visible = return_button.visible
-	rematch_button.disabled = not return_button.visible
-	if not setup:
-		render_defense(state, defender)
+
+	floor_plan.present(state, seat)
+	var ended := String(state.phase) == "defense_complete"
+	end_row.visible = ended and reconnect_until == 0
+	rematch_button.disabled = not end_row.visible
+	if ended:
+		transfer_popup.hide()
+		_set_armed_item("")
+
+	if seat == HUNTER_SEAT:
+		_render_hunter_hud(state)
+	else:
+		_render_defender_hud(state)
+
+func _render_hunter_hud(state: Dictionary) -> void:
+	defender_tray.hide()
+	var setup := String(state.phase) == "setup"
+	var playing := String(state.phase) == "defense"
+	hunter_tray.visible = playing and reconnect_until == 0
+
+	var secs := maxi(0, ceili(((200.0 if setup else 3200.0) - float(state.tick)) / 10.0))
+	var alive := 0
+	for d in state.defenders:
+		if not bool(d.eliminated):
+			alive += 1
+
+	metric_captions["A"].text = "TIME"
+	numbers["A"].text = "%d:%02d" % [secs / 60, secs % 60]
+	metric_captions["D"].text = "PREY ALIVE"
+	numbers["D"].text = "%d / %d" % [alive, state.defenders.size()]
+
+	if setup or state.get("hunter") == null:
+		metric_captions["B"].text = "STATUS"
+		numbers["B"].text = "LOCKED"
+		metric_captions["C"].text = "LEVEL"
+		numbers["C"].text = "LV 1"
+		board_status.text = "Containment opens in %ds · Defenders are claiming shelters." % secs
+		threat.text = "Steer with WASD / Stick or tap occupied shelters to hunt."
 		return
-	actions.hide()
-	threat.hide()
 
+	var h: Dictionary = state.hunter
+	var lv := int(h.get("level", 1))
+	var next_xp: int = HUNTER_XP_CAPS[mini(lv, 4)]
+	metric_captions["B"].text = "HUNTER HP"
+	numbers["B"].text = "%d/%d" % [int(h.hp), int(h.maxHp)]
+	metric_captions["C"].text = "EVOLUTION"
+	numbers["C"].text = "LV%d · %d/%d" % [lv, int(h.get("xp", 0)), next_xp] if lv < 4 else "LV4 MAX"
 
-func render_defense(state: Dictionary, defender: Dictionary) -> void:
+	if String(state.phase) == "defense_complete":
+		board_status.text = result_name(state.result)
+	elif int(state.tick) < int(h.stunnedUntil):
+		board_status.text = "STUNNED BY DOOR EMP!"
+	else:
+		board_status.text = "HUNTING · Steer with WASD/Stick or tap a room. Return to North Gate to heal."
+
+	var blackout := state.has("breaker") and int(state.tick) < int(state.breaker.trippedUntil)
+	threat.text = "Main Breaker: %s · Slash doors & runners to gain XP and unlock skills." % ("BLACKOUT ACTIVE" if blackout else "Online")
+
+	var lunge_cd := maxi(0, ceili((float(h.get("lungeReadyTick", 0)) - float(state.tick)) / 10.0))
+	skill_buttons["lunge"].disabled = pending or lunge_cd > 0 or int(state.tick) < int(h.stunnedUntil)
+	skill_buttons["lunge"].text = "Feral Lunge\n%ds" % lunge_cd if lunge_cd > 0 else "Feral Lunge\n+65% Speed"
+
+	var roar_cd := maxi(0, ceili((float(h.get("roarReadyTick", 0)) - float(state.tick)) / 10.0))
+	skill_buttons["roar"].disabled = pending or lv < 2 or roar_cd > 0 or int(state.tick) < int(h.stunnedUntil)
+	skill_buttons["roar"].text = "Jam Roar\nUnlock Lv2" if lv < 2 else ("Jam Roar\n%ds" % roar_cd if roar_cd > 0 else "Jam Roar\nJam Turrets")
+
+	var blk_cd := maxi(0, ceili((float(h.get("blackoutReadyTick", 0)) - float(state.tick)) / 10.0))
+	skill_buttons["blackout"].disabled = pending or lv < 3 or blk_cd > 0 or int(state.tick) < int(h.stunnedUntil)
+	skill_buttons["blackout"].text = "Blackout\nUnlock Lv3" if lv < 3 else ("Blackout\n%ds" % blk_cd if blk_cd > 0 else "Blackout\nCut Power")
+
+func _render_defender_hud(state: Dictionary) -> void:
+	hunter_tray.hide()
+	var defender: Dictionary = state.defenders[seat]
+	var setup := String(state.phase) == "setup"
+	var playing := String(state.phase) == "defense"
+	var eliminated := bool(defender.eliminated)
+	var has_room: bool = defender.roomId != null and int(state.rooms[int(defender.roomId)].integrity) > 0
+	var secs := maxi(0, ceili(((200.0 if setup else 3200.0) - float(state.tick)) / 10.0))
+
+	metric_captions["A"].text = "TIME"
+	numbers["A"].text = "%d:%02d" % [secs / 60, secs % 60]
+	metric_captions["B"].text = "SUIT / DOOR"
+
+	if setup:
+		defender_tray.hide()
+		numbers["B"].text = "%d HP" % int(defender.hp)
+		metric_captions["C"].text = "SUPPLIES"
+		numbers["C"].text = str(int(state.rooms[int(defender.roomId)].supplies)) if defender.roomId != null else "--"
+		metric_captions["D"].text = "CHARGE"
+		numbers["D"].text = str(int(state.rooms[int(defender.roomId)].charge)) if defender.roomId != null else "--"
+		if defender.roomId != null:
+			var rid := int(defender.roomId)
+			board_status.text = "%s Secured · %ds\n%s" % [SHELTER_NAMES[rid], secs, PERK_INFO[rid]]
+		else:
+			board_status.text = "CLAIM A SHELTER · %ds\nSteer with WASD / Thumbstick or tap an open room!" % secs
+		threat.text = "Tip: Press Tab/M or [Cam] to peek the full annex map."
+		return
+
+	if not has_room:
+		current_room = {}
+		_set_armed_item("")
+		defender_tray.hide()
+		numbers["B"].text = "OUT" if eliminated else "%d HP" % int(defender.hp)
+		metric_captions["C"].text = "CARRY SUP"
+		numbers["C"].text = str(int(defender.get("carrySupplies", 0)))
+		metric_captions["D"].text = "CARRY CHG"
+		numbers["D"].text = str(int(defender.get("carryCharge", 0)))
+		if String(state.phase) == "defense_complete":
+			board_status.text = result_name(state.result)
+		elif eliminated:
+			board_status.text = "ELIMINATED · Spectating surviving teammates"
+		else:
+			board_status.text = "ON FOOT IN CORRIDOR! Sprint to an open shelter or unlatched ally door!"
+		_update_threat_line(state, -1, eliminated)
+		return
+
 	current_room = state.rooms[int(defender.roomId)]
-	var playing: bool = state.phase == "defense"
-	var seconds := maxi(0, ceili((3200 - float(state.tick)) / 10))
-	var maximum: int = MAX_HP[int(current_room.shutter)]
-	var own := "Shelter %d · %d/%d integrity" % [int(current_room.id) + 1, current_room.integrity, maximum]
-	var outcome := result_name(state.result)
-	var breached: bool = current_room.integrity <= 0
-	if breached:
-		own = "Shelter %d breached · Spectating" % (int(current_room.id) + 1)
-	metrics.visible = playing
-	numbers["Time"].text = "%d:%02d" % [seconds / 60, seconds % 60]
-	numbers["Supplies"].text = str(int(current_room.supplies))
-	numbers["Charge"].text = str(int(current_room.charge))
-	board_status.text = own if playing else outcome + "\n" + own
-	var hunter: Dictionary = state.hunter
-	var location := {"Entrance": "Service entrance", "N": "North", "E": "East", "S": "South", "W": "West", "M": "West passage", "Q": "East passage"}
-	var whereabouts: String = location[hunter.node]
-	if hunter.travel != null:
-		whereabouts += " → %s" % location[hunter.travel.to]
-	var intent := String(hunter.state).capitalize()
-	if hunter.target != null:
-		intent = "Targeting Shelter %d" % (int(hunter.target) + 1)
-		if hunter.travel == null:
-			intent = "Attacking Shelter %d" % (int(hunter.target) + 1)
-	var stunned: bool = state.tick < hunter.stunnedUntil
-	if stunned:
-		intent = "Stunned"
-	var under_attack: bool = hunter.state == "hunting" and hunter.travel == null and hunter.target == current_room.id and not stunned and not breached
-	threat.add_theme_color_override("font_color", Presentation.RUST if under_attack else Presentation.PAPER)
-	threat.text = "Hunter · %d/180 HP\n%s · %s" % [hunter.hp, whereabouts, intent] if playing else ""
-	if under_attack:
-		threat.text += " · YOUR DOOR"
-	var teammate: Dictionary = state.rooms[int(state.defenders[1 - seat].roomId)]
-	threat.text += ("\n" if playing else "") + "%s · Shelter %d · %s" % [
-		"Bot teammate" if state.solo else "Teammate", int(teammate.id) + 1,
-		"%d HP · %d charge" % [teammate.integrity, teammate.charge] if teammate.integrity > 0 else "Breached"]
-	threat.show()
-	if not state.solo and not teammate_connected:
-		threat.text += " · Disconnected"
-	actions.visible = playing and not breached and reconnect_until == 0
-	for id in ITEMS:
+	var rid := int(current_room.id)
+	var max_hp := int(current_room.get("maxIntegrity", 72))
+	numbers["B"].text = "%d/%d" % [int(current_room.integrity), max_hp]
+	metric_captions["C"].text = "SUPPLIES"
+	numbers["C"].text = str(int(current_room.supplies))
+	metric_captions["D"].text = "CHARGE"
+	numbers["D"].text = "%d/%d" % [int(current_room.charge), int(current_room.get("chargeCap", 40))]
+
+	var blackout := state.has("breaker") and int(state.tick) < int(state.breaker.trippedUntil)
+	if String(state.phase) == "defense_complete":
+		board_status.text = result_name(state.result)
+	elif blackout:
+		board_status.text = "⚡ BLACKOUT (-50% Charge) · Unlatch & fix Central Breaker (+18S/+10C)!"
+	else:
+		board_status.text = "%s · %s" % [SHELTER_NAMES[rid], PERK_INFO[rid]]
+
+	_update_threat_line(state, rid, eliminated)
+	defender_tray.visible = playing and not eliminated and reconnect_until == 0
+
+	var discount := rid == 4
+	for entry_def in SPATIAL_ITEMS:
+		var id: String = entry_def[0]
+		var label: String = entry_def[1]
 		var item: Dictionary = state.catalog[id]
-		var button: Button = build_buttons[id]
-		button.visible = int(current_room[item.slot]) == int(item.requires)
-		button.disabled = pending or current_room.supplies < item.supplies or current_room.charge < item.charge
-		button.text = "%s\n%d supplies / %d charge" % [ITEMS[id], item.supplies, item.charge]
-	var cooldown := maxi(0, ceili((float(current_room.repairReadyTick) - float(state.tick)) / 10))
-	repair_button.disabled = pending or cooldown > 0 or current_room.integrity >= maximum or current_room.supplies < 6
-	repair_button.text = "Repair shutter\n%ds cooldown" % cooldown if cooldown > 0 else "Repair shutter\n6 supplies"
-	var transfer_cooldown := maxi(0, ceili((float(current_room.transferReadyTick) - float(state.tick)) / 10))
-	var transfer_detail := "5 charge to teammate"
-	if teammate.integrity <= 0:
-		transfer_detail = "Teammate breached"
-	elif transfer_cooldown > 0:
-		transfer_detail = "%ds cooldown" % transfer_cooldown
-	elif teammate.charge > 35:
-		transfer_detail = "Teammate at capacity"
-	transfer_button.disabled = pending or transfer_cooldown > 0 or teammate.integrity <= 0 or current_room.charge < 5 or teammate.charge > 35
-	transfer_button.text = "Send charge\n%s" % transfer_detail
-	var emp_cooldown := maxi(0, ceili((float(current_room.empReadyTick) - float(state.tick)) / 10))
-	var emp_hint := "6 charge · Wait for attack"
-	if emp_cooldown > 0:
-		emp_hint = "%ds cooldown" % emp_cooldown
-	elif under_attack:
-		emp_hint = "6 charge · Stun hunter"
-	emp_button.disabled = pending or not under_attack or emp_cooldown > 0 or current_room.charge < 6
-	emp_button.text = "Door EMP\n%s" % emp_hint
+		var btn: Button = build_buttons[id]
+		var sup_cost := maxi(1, floori(float(item.supplies) * 0.85)) if discount else int(item.supplies)
+		var chg_cost := int(item.charge)
+		var prereq_ok := _check_build_prereq(current_room, id, item)
+		btn.disabled = pending or not prereq_ok or int(current_room.supplies) < sup_cost or int(current_room.charge) < chg_cost
+		var prefix := "▶ " if armed_item == id else ""
+		btn.text = "%s%s\n%dS / %dC" % [prefix, label, sup_cost, chg_cost]
+
+	var rep_cd := maxi(0, ceili((float(current_room.repairReadyTick) - float(state.tick)) / 10.0))
+	repair_button.disabled = pending or rep_cd > 0 or int(current_room.integrity) >= max_hp or int(current_room.supplies) < 6
+	repair_button.text = "Repair\n%ds" % rep_cd if rep_cd > 0 else "Repair\n6S"
+
+	var emp_cost := 4 if rid == 0 else 6
+	var emp_cd := maxi(0, ceili((float(current_room.empReadyTick) - float(state.tick)) / 10.0))
+	var hunter_near := _hunter_near_room(state, rid)
+	emp_button.disabled = pending or not hunter_near or emp_cd > 0 or int(current_room.charge) < emp_cost
+	emp_button.text = "EMP\n%ds" % emp_cd if emp_cd > 0 else ("EMP NOW!\n%dC" % emp_cost if hunter_near else "Door EMP\n%dC" % emp_cost)
+
+	var unlatched := bool(defender.get("unlatched", false))
+	unlatch_button.disabled = pending
+	unlatch_button.text = "Bolt\nDoor" if unlatched else "Unlatch\nDoor"
+	evac_button.disabled = pending
+	evac_button.text = "EVAC\nOUT"
+
+	var tr_cd := maxi(0, ceili((float(current_room.transferReadyTick) - float(state.tick)) / 10.0))
+	transfer_button.disabled = pending or tr_cd > 0 or int(current_room.charge) < 5
+	transfer_button.text = "Send 5C\n%ds" % tr_cd if tr_cd > 0 else "Send 5C\nAllies"
+
+func _check_build_prereq(room: Dictionary, id: String, item: Dictionary) -> bool:
+	var kind := String(item.kind)
+	if kind == "shutter":
+		return int(room.shutter) == int(item.requires)
+	var structs: Array = room.get("structures", [])
+	if int(item.requires) > 0:
+		for s in structs:
+			if String(s.kind) == kind and int(s.tier) == int(item.requires):
+				return true
+		return kind == "generator" and int(room.generator) == 1
+	var count := 0
+	for s in structs:
+		if String(s.kind) == kind:
+			count += 1
+	return count < int(item.maxCount)
+
+func _hunter_near_room(state: Dictionary, rid: int) -> bool:
+	if state.get("hunter") == null or rid < 0:
+		return false
+	var h: Dictionary = state.hunter
+	if int(state.tick) < int(h.stunnedUntil) or String(h.state) == "recovering":
+		return false
+	var door: Array = floor_plan.rooms_on_grid[rid].door_tile
+	return Vector2(float(h.x), float(h.y)).distance_to(Vector2(float(door[0]) + 0.5, float(door[1]) + 0.5)) <= 3.6
+
+func _update_threat_line(state: Dictionary, own_rid: int, _eliminated: bool) -> void:
+	if state.get("hunter") == null:
+		threat.text = ""
+		return
+	var h: Dictionary = state.hunter
+	var alive_allies := 0
+	for d in state.defenders:
+		if not bool(d.eliminated):
+			alive_allies += 1
+	var near := _hunter_near_room(state, own_rid)
+	threat.add_theme_color_override("font_color", Presentation.RUST if near else Presentation.STEEL)
+	var alert := " · ⚠ HUNTER AT YOUR DOOR!" if near else ""
+	var crates_cnt: int = state.get("crates", []).size()
+	var crate_hint := (" · %d Corridor Crate(s) active" % crates_cnt) if crates_cnt > 0 else ""
+	threat.text = "Hunter Lv%d (%d/%d HP) · %d Defenders alive%s%s" % [
+		int(h.get("level", 1)), int(h.hp), int(h.maxHp), alive_allies, crate_hint, alert
+	]
