@@ -1,0 +1,13 @@
+{
+  "name": "night-shift",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server/main.ts",
+    "test": "node --test server/*.test.ts",
+    "preview": "node server/preview.ts"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
